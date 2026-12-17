@@ -41,7 +41,7 @@ npm install
 
 # From repo root — Turborepo fans these out to every workspace that DEFINES the task.
 # Not every workspace defines every task, so these only run where the script exists:
-npm run dev          # turbo run dev (persistent, uncached)
+npm run dev          # turbo run dev — starts WEB only (mobile has no `dev` script; use `npx expo start`)
 npm run build        # turbo run build (web only)
 npm run lint         # turbo run lint (web only)
 npm run typecheck    # turbo run typecheck — covers mobile + shared; web typechecks via `next build`
@@ -69,6 +69,10 @@ node scripts/provision-device.mjs --imei <IMEI> --flespi-id <ID>   # skip the Fl
 # One-time per environment: create the Flespi geofence + ignition calculators and the
 # platform webhook; prints FLESPI_GEOFENCE_CALC_ID / FLESPI_IGNITION_CALC_ID for Vercel
 node scripts/setup-flespi-alerts.mjs --url https://<deployed-app>   # needs FLESPI_TOKEN, FLESPI_ALERTS_WEBHOOK_TOKEN
+
+# Moving to a NEW Flespi account: Flespi ids are per-account, so re-map devices.flespi_device_id by IMEI,
+# re-create geofences and re-attach calcs. Dry-run by default; --apply writes.
+node scripts/migrate-flespi-account.mjs [--apply] [--clone-trips-calc <oldCalcId>]
 ```
 
 **No automated test suite exists yet.** Verification is manual — see the end-to-end
@@ -115,9 +119,10 @@ The web app runs **Next.js 16 with Turbopack**. Breaking changes that affect how
 - **RLS is additive, not a rewrite.** Migration `0006_admin.sql` adds new permissive policies (`... admin read/manage`, gated by `is_admin()`) alongside the existing owner/role policies instead of extending `user_vehicle_role()`/`can_read_device()`. Postgres OR's permissive policies together, so an admin account still sees only their own vehicles in the consumer app (`/dashboard`, `/map`) — `is_admin()` only unlocks `/api/admin/*`. Follow this pattern (new additive policy, not a shared-helper edit) for any future platform-wide role.
 - **`AdminRepository`** wraps admin-only RPCs (`admin_vehicles`, `admin_users`, `admin_user_access` — same `auth.users`-isn't-PostgREST-accessible reason as `vehicle_members`) and reuses `VehicleRepository`/`SharingRepository` for mutations. `admin_vehicles` deliberately does **not** filter `deleted_at is null` — support needs to see soft-deleted vehicles to investigate claims/history.
 - **Command dispatch is shared, not duplicated.** `dispatchCommand()` (`apps/web/lib/api/commands.ts`) holds the rate-limit → log → send-to-Flespi → mark-result sequence used by both `/api/vehicles/:id/commands` and `/api/admin/vehicles/:id/commands`; the 10/min rate limit is per-`userId` with no admin exception.
+- **Admins can edit and soft-delete any vehicle** (migration `0008`, additive `vehicles admin update` policy) — e.g. to retire a customer's vehicle when offboarding them. Still soft-delete only; `command_logs` survives.
 - **Layout-level authorization, not proxy-level.** `proxy.ts` only checks that a session exists (same as `(app)/layout.tsx`); `(admin)/admin/layout.tsx` does the actual `is_admin()` RPC check and redirects non-admins. Adding that DB round-trip to the proxy matcher wasn't judged worth it for a handful of internal routes.
 - **`ADMIN_HOST` (optional env var, e.g. `admin.vivancar.cl`)** is an opacity layer on top of the real gate, applied in `proxy.ts`: when set, `/admin` and `/api/admin/*` 404 on the normal domain and are only reachable on that host, and that host serves nothing but `/admin`, `/api/admin`, and auth pages (everything else redirects to `/admin/vehicles`). Same Vercel project/deploy, just an extra domain — unset, behavior is unchanged. Never treat this as the security boundary; that's `is_admin()` + RLS.
-- Device provisioning is also reachable from the admin panel (`POST /api/admin/devices`, same Flespi lookup + `claim_code` generator as `scripts/provision-device.mjs`, factored into `lib/devices/claimCode.ts`), alongside direct-assign-to-user (`/api/admin/devices/:id/assign`) as an alternative to the customer redeeming a claim code themselves.
+- Device provisioning is also reachable from the admin panel (`POST /api/admin/devices`, same Flespi lookup + `claim_code` generator as `scripts/provision-device.mjs`, factored into `lib/devices/claimCode.ts`). Unlike the script, if the IMEI isn't in Flespi the admin route **creates** it (`createDevice`, Concox by default, ident = IMEI) and attaches it to `FLESPI_TRIPS_CALC_ID`. Alongside it there's direct-assign-to-user (`/api/admin/devices/:id/assign`) as an alternative to the customer redeeming a claim code themselves.
 
 ## Key Architectural Rules
 
@@ -134,6 +139,8 @@ The web app runs **Next.js 16 with Turbopack**. Breaking changes that affect how
 **RLS policies must not query each other directly.** A `vehicles` policy reading `vehicle_users` while the `vehicle_users` policy reads `vehicles` makes Postgres abort with *"infinite recursion detected in policy"*. All cross-table checks go through the `SECURITY DEFINER` helpers `user_vehicle_role()` / `can_read_device()` (migration `0003`), which bypass RLS internally and break the cycle. Reach for those before writing a subquery in a new policy.
 
 **Claim validation lives in Postgres, not in the route.** `claim_device` (migration `0002`) is a `SECURITY DEFINER` function that rate-limits, consumes the code and creates the vehicle in one transaction. It must stay there: users hold the anon key and can call `supabase.rpc()` directly, so any check implemented only in the Route Handler is bypassable. The function returns a result code (`OK` / `INVALID_CODE` / `RATE_LIMITED`) instead of raising — a `raise` would roll back the `claim_attempts` row and void the rate limit.
+
+**Admin `SECURITY DEFINER` RPCs gate themselves.** Functions like `admin_assign_device` (migration `0007`) take the target user as a parameter (not `auth.uid()`) and bypass RLS entirely, so no policy protects them — the `is_admin()` check must live *inside* the function body. Any new RPC that acts on another user's behalf needs the same in-body gate.
 
 **Flespi token is server-only.** The `FLESPI_TOKEN` env var is used exclusively inside Next.js API Routes (`/api/*`). It must never be passed to the client.
 
@@ -225,7 +232,7 @@ Row Level Security is enabled on all tables. Every query through the Supabase se
 - Trips: `GET /gw/calcs/{FLESPI_TRIPS_CALC_ID}/devices/{id}/intervals/all` — a **trip calculator**, never raw `/messages` over the *full* history range (that returns tens of thousands of raw points, times out, and isn't trips). `getTrips` returns `[]` when `FLESPI_TRIPS_CALC_ID` is unset so History degrades to "no trips" instead of erroring.
 - Trip path: `GET /gw/devices/{id}/messages?data={from,to,fields}` (`getTripRoute`, used by `/api/vehicles/:id/trips/path`) IS the one legitimate raw-`/messages` call — bounded to a single trip's `begin`/`end` window with a hard 24h cap, so it's hundreds of points, not the full history. Don't widen that window or reuse the pattern for anything but drawing one trip's path.
 - Send command: `POST /gw/devices/{flespi_device_id}/commands` is the **real-time** endpoint (not `/commands-queue`): Flespi waits up to the command's `timeout` (5–60s) for the device and returns `executed` + `response` in the same call, so `dispatchCommand` marks the log `confirmed`/`failed` immediately — no webhook needed for the ACK. Commands are protocol-specific: `toFlespiCommand(type, protocol)` looks up the device's `protocol_name` in Flespi and returns `null` (→ 422) when unsupported. Only `concox` is mapped today (text commands via `custom`, e.g. `RELAY,1#` block / `RELAY,0#` unblock); `wialon-retranslator` devices (data relayed from another platform) can never take commands. Teltonika is a later phase.
-- Incoming events: Flespi → `POST /api/webhooks/flespi` (validate HMAC). The handler does exactly two things via the service client: confirm commands (`command_logs` → `confirmed`) and record typed business events into `vehicle_events`. Raw telemetry with no recognizable event type is ignored — **never persist telemetry**. `vehicle_events` is the deliberate exception: interpreted business facts (disconnect, low battery, ignition, geofence), not GPS data.
+- Incoming events: Flespi → `POST /api/webhooks/flespi` (HMAC-SHA256 of the raw body with `FLESPI_WEBHOOK_SECRET`, read from `x-signature`/`x-hub-signature`). Note Flespi's own webhooks can't HMAC-sign — that's why command ACKs no longer depend on this route and why the intervals webhook uses a header token instead. The handler does exactly two things via the service client: confirm commands (`command_logs` → `confirmed`) and record typed business events into `vehicle_events`. Raw telemetry with no recognizable event type is ignored — **never persist telemetry**. `vehicle_events` is the deliberate exception: interpreted business facts (disconnect, low battery, ignition, geofence), not GPS data.
 - All Flespi REST responses are validated with `FlespiEnvelopeSchema` (structure only — field names vary by protocol, so `transforms.ts` extracts each field defensively via `num()`/`bool()` candidate-key lookups).
 
 ## Client-Side Telemetry Polling
@@ -269,6 +276,7 @@ GOOGLE_SERVICES_JSON=                # EAS file env var (FCM for push); local fa
 - **ESLint** + **Prettier** — run `npm run lint` before committing.
 - Errors bubble up as `{ data: null, error: "message" }` — no unhandled promise rejections in route handlers.
 - Command buttons on the Security screen always show a confirmation dialog before calling the API.
+- **Language:** UI copy, SQL migration comments, docs and commit messages are in Spanish; commits use conventional prefixes (`feat(flespi): …`, `docs: …`, `chore: …`).
 
 ## Scalability Path
 
